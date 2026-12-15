@@ -1,0 +1,73 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "pioneer-bridge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+    "traces": { "enabled": false }
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Coordinator"] }],
+  "triggers": { "crons": ["*/10 * * * *"] },
+  "env": {
+    "preview": {
+      "name": "pioneer-bridge-preview",
+      "secrets": { "required": ["CLIENTS"] },
+      "vars": { "STAGE": "preview", "EMAIL_DAILY": 80, "QQ_DAILY": 200 },
+      "durable_objects": { "bindings": [{ "name": "COORDINATOR", "class_name": "Coordinator" }] },
+      "queues": {
+        "producers": [
+          { "binding": "EMAIL", "queue": "pioneer-bridge-preview-email" },
+          { "binding": "QQ", "queue": "pioneer-bridge-preview-qq" }
+        ],
+        "consumers": [
+          {
+            "queue": "pioneer-bridge-preview-email",
+            "max_batch_size": 5,
+            "max_batch_timeout": 1,
+            "max_retries": 20,
+            "max_concurrency": 1
+          },
+          {
+            "queue": "pioneer-bridge-preview-qq",
+            "max_batch_size": 5,
+            "max_batch_timeout": 1,
+            "max_retries": 20,
+            "max_concurrency": 1
+          }
+        ]
+      }
+    },
+    "production": {
+      "name": "pioneer-bridge-production",
+      "secrets": { "required": ["CLIENTS", "RESEND_API_KEY", "QQ_APP_ID", "QQ_APP_SECRET"] },
+      "vars": { "STAGE": "production", "EMAIL_DAILY": 80, "QQ_DAILY": 200 },
+      "durable_objects": { "bindings": [{ "name": "COORDINATOR", "class_name": "Coordinator" }] },
+      "queues": {
+        "producers": [
+          { "binding": "EMAIL", "queue": "pioneer-bridge-production-email" },
+          { "binding": "QQ", "queue": "pioneer-bridge-production-qq" }
+        ],
+        "consumers": [
+          {
+            "queue": "pioneer-bridge-production-email",
+            "max_batch_size": 5,
+            "max_batch_timeout": 1,
+            "max_retries": 20,
+            "max_concurrency": 1
+          },
+          {
+            "queue": "pioneer-bridge-production-qq",
+            "max_batch_size": 5,
+            "max_batch_timeout": 1,
+            "max_retries": 20,
+            "max_concurrency": 1
+          }
+        ]
+      }
+    }
+  }
+}

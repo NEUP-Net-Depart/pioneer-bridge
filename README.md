@@ -1,0 +1,72 @@
+# Pioneer Bridge
+
+内部纯文本消息网关。调用方通过 Cloudflare Service Binding 提交单条消息，Bridge 用两个独立的 Queue 投递到 Resend 和官方 QQ Bot。每个环境只有一个名为 `bridge` 的 SQLite Durable Object。Bridge 不读取调用方数据库，不处理业务模板、回调或入站消息。
+
+## 接入
+
+在调用方对应的 Wrangler 环境中配置绑定。生产环境将 `service` 换为 `pioneer-bridge-production`。Bridge 关闭了 `workers.dev` 和 Preview URLs，未配置公网路由。
+
+```json
+{ "services": [{ "binding": "BRIDGE", "service": "pioneer-bridge-preview" }] }
+```
+
+为调用方单独设置 `BRIDGE_TOKEN` Secret。每条逻辑消息生成一个稳定的 `key`，超时重试时保留原值和请求内容。示例中的主机名仅供绑定构造 URL。
+
+```ts
+const response = await env.BRIDGE.fetch('https://bridge/v1/messages', {
+  method: 'POST',
+  headers: {
+    'X-Client-Id': 'example',
+    Authorization: `Bearer ${env.BRIDGE_TOKEN}`,
+    'Idempotency-Key': key,
+    'Content-Type': 'application/json',
+  },
+  body: JSON.stringify({ channel: 'email', to: 'user@example.org', subject: '通知', text: '内容', ttl: 900 }),
+});
+```
+
+`POST /v1/messages` 接收最多 64 KiB 的 UTF-8 JSON，拒绝未知字段。`Idempotency-Key` 为 1–128 位字母、数字或 `_.:-`。`text` 必填且非空。`ttl` 从第一次预留起算，单位为秒，可选 60–21600 的整数，默认 3600。
+
+| channel | to | 附加约束 |
+| --- | --- | --- |
+| `email` | 单个常用 ASCII 邮箱地址 | 必填 `subject`，最多 200 个 UTF-16 码元，无换行。发件地址由网关指定 |
+| `qq_group` | 当前机器人的 `group_openid` | `text` 最多 2000 个 UTF-16 码元 |
+| `qq_user` | 当前机器人的 `user_openid` | 同上。使用好友单聊 OpenID，不传 QQ 号或群成员 ID |
+
+- `202 {"id":"…"}` 表示队列已确认写入。相同客户端、相同键和内容重放返回 `200` 与现有状态，换内容返回 `409`。
+- `400/413/415` 表示请求无效、过大或格式错误，`401/403` 表示身份或渠道权限错误，`429` 表示日预算不足。`503` 或网络异常可能已经入队，至少等 10 秒后用原键重试，别换键。如果尚未写入队列，只有调用方重试才能补交正文。
+- `GET /v1/messages/{id}` 和 `GET /v1/stats/YYYY-MM-DD` 只需相同的身份头，仅返回本客户端的数据。未知或越权 ID 返回 `404`。状态包含 `id, channel, state, attempts, expiresAt`，统计返回 `{date, counts: [{channel, event, n}]}`，按事件发生的 UTC 日汇总 `reserved`、`quota`、`attempt`、`retry` 和各终态。
+
+## 语义及运维
+
+- 预留幂等键与日配额在一次 SQLite 事务内完成。入队确认丢失时，消费者可直接认领 `pending`。队列重复投递需通过内容摘要、当前权限、发送身份和状态检查。`queued`、`sending`、`retry` 表示排队、已认领和退避中。
+- `sent` 只表示上游已受理。其余终态为 `simulated`、`failed`、`expired` 和 `unknown`。发送中断且 60 秒内没有结果时按 `unknown` 处理。先核对上游记录，避免手动重复发送。状态与幂等键保留到过期后 48 小时，过后应避免再提交旧请求。每 10 分钟清理过期记录，统计保留当日及此前 30 个 UTC 日。
+- 每条最多认领 3 次，退避至少 10 秒、60 秒。Resend 使用网关消息 ID 作 [24 小时幂等键](https://resend.com/docs/dashboard/emails/idempotency-keys)，限流尊重 `Retry-After`，超时或 5xx 可以在 TTL 内重试。QQ [主动消息](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html)不带被动回复参数。获取令牌失败或发送遇到 401/429 可重试，发送超时、5xx 或无法确认受理时停止并标记 `unknown`。
+- 两个渠道分别限制每秒 5 次认领，QQ 群聊和私聊合计每分钟 20 次。队列最多重试 20 次，包含本地限流等待和基础设施故障。已过期的任务不会发起新投递。队列耗尽重试且未能回写时，由状态查询或定时清理收敛到期状态。
+- `EMAIL_DAILY` 和 `QQ_DAILY` 默认分别为 80、200，按实际账户用量预留余量。配额按 UTC 日、客户端及共享渠道同时检查，失败不返还，同日重试不重复扣减，跨日消费重新检查并预留。上游另有账户、关系、月度等限制，需单独监控。
+- 在 Cloudflare 查看 Queues 积压、重试、Workers 错误和 Durable Object 指标。结构化日志可按 `event`、`id`、`state` 排查。关闭自动请求日志和追踪。队列包含投递所需正文和收件地址，应限制队列读取权限。日志及状态库不保存正文、收件地址、原始幂等键或凭证。
+
+## 本地开发
+
+使用 Node.js 24 和 npm。运行 `npm ci`、`npm run verify`，依次检查严格类型、Biome、Workers Vitest 和两套环境的 Wrangler dry-run。测试拦截上游请求。`npm run dev` 默认使用本地 Preview，强制模拟所有渠道。
+
+在被忽略的 `.dev.vars.preview` 中填写 `CLIENTS`。下例仅用于本地，部署时分别生成随机令牌，例如 `openssl rand -hex 32`。
+
+```dotenv
+CLIENTS='{"example":{"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","channels":["email","qq_group","qq_user"],"from":"notify@example.org","emailDaily":20,"qqDaily":40}}'
+```
+
+`CLIENTS` 是以客户端 ID 为键的 JSON 对象。ID 使用 1–48 位小写字母、数字、`_` 或 `-`。令牌必须互不相同，使用 32–128 位字母、数字、`_` 或 `-`。只开放所需 `channels`。邮件需要 `from` 和 `emailDaily`，两种 QQ 权限共用 `qqDaily` 和当前环境的机器人。配额须为非负整数，设为 0 可暂停。更换发件地址或机器人、撤销权限会阻止旧任务发出。
+
+## 部署
+
+1. 每个环境在对应 Cloudflare 账户中创建两个队列。以下命令使用 Preview，生产环境获授权后将 `preview` 替换为 `production`。首次部署会应用 SQLite 迁移。
+
+   ```sh
+   npx wrangler queues create pioneer-bridge-preview-email
+   npx wrangler queues create pioneer-bridge-preview-qq
+   ```
+
+2. 在 GitHub 建立 `preview`、`production` 两个 Environment，分别配置 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN` 和 `CLIENTS` Secrets。Cloudflare 令牌需能部署 Worker、管理队列绑定和定时触发器。`CLIENTS` 只填 JSON 值。为生产环境启用审核和 `main` 分支限制，隔离各环境的令牌。
+3. 生产环境另配 `RESEND_API_KEY`、`QQ_APP_ID`、`QQ_APP_SECRET` Secrets。确认 Resend 发件域已验证，QQ Bot 具备主动发送权限、目标关系和接口访问条件。工作流通过 `--secrets-file` 将应用凭证随版本写入 Worker Secrets，轮换时更新对应 GitHub Environment 后重新发布。
+4. Push 和 PR 只执行检查。通过 **Actions → Pioneer Bridge → Run workflow** 从 `main` 选择目标环境，默认 `preview`。先用 Preview 验证绑定和 `simulated` 终态。Production 会真实发送。
