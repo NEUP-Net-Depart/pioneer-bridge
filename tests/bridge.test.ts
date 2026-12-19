@@ -1,3 +1,6 @@
+import { createPrivateKey, sign, verify, createPublicKey } from 'node:crypto';
+import { receive } from '../src/events';
+import ingress from '../src/ingress';
 import { createMessageBatch, reset, runInDurableObject } from 'cloudflare:test';
 import { env as bindings } from 'cloudflare:workers';
 import { assert, afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -46,10 +49,11 @@ function call(
   client = 'alpha',
   path = '/v1/messages',
   token = client === 'alpha' ? a : b,
+  method = body ? 'POST' : 'GET',
 ) {
   return worker.fetch(
     new Request(`https://bridge${path}`, {
-      method: body ? 'POST' : 'GET',
+      method,
       headers: {
         'X-Client-Id': client,
         Authorization: `Bearer ${token}`,
@@ -219,4 +223,151 @@ it('does not deliver queued mail under a replaced sender identity', async () => 
   env.CLIENTS = env.CLIENTS.replace('alpha@example.org', 'other@example.org');
   await consume(job);
   expect(await db().status('alpha', job.id)).toMatchObject({ state: 'failed', attempts: 0 });
+});
+
+const api = (path: string, method = 'GET', client = 'alpha') => call(undefined, '', client, path, undefined, method);
+async function start(channel = 'qq_user') {
+  const response = await call({ channel }, '', 'alpha', '/v1/bindings');
+  expect(response.status).toBe(201);
+  return response.json<{ bindingId: string; code: string; shareUrl?: string; state: string }>();
+}
+async function confirm(binding: string) {
+  const res = await api(`/v1/bindings/${binding}/confirm`, 'POST');
+  expect(res.status).toBe(200);
+  return (await res.json<{ targetId: string }>()).targetId;
+}
+
+const secret = '12345678901234567890123456789012';
+const privateKey = createPrivateKey({
+  key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(secret)]),
+  format: 'der',
+  type: 'pkcs8',
+});
+function callback(payload: unknown, offset = 0, alter = false) {
+  const ts = String(Math.floor(Date.now() / 1000) + offset);
+  const body = JSON.stringify(payload);
+  const sig = sign(null, Buffer.from(ts + body), privateKey);
+  return receive(
+    new Request('https://events/qq/events', {
+      method: 'POST',
+      body: alter ? body + ' ' : body,
+      headers: { 'X-Bot-Appid': 'bot', 'X-Signature-Timestamp': ts, 'X-Signature-Ed25519': sig.toString('hex') },
+    }),
+    env,
+  );
+}
+function event(t: string, d: Record<string, unknown>) {
+  return callback({ op: 0, t, d: { timestamp: Math.floor(Date.now() / 1000), ...d } });
+}
+function production() {
+  Object.assign(env, { STAGE: 'production', QQ_APP_ID: 'bot', QQ_APP_SECRET: secret });
+}
+
+it('keeps API routes private and authenticates raw callback bytes, timestamp and QQ handshake', async () => {
+  production();
+  const challenge = { op: 13, d: { plain_token: 'challenge', event_ts: String(Math.floor(Date.now() / 1000)) } };
+  const forwarded = vi.fn();
+  expect(
+    (
+      await ingress.fetch(new Request('https://events/v1/messages', { method: 'POST' }), {
+        EVENTS: { fetch: forwarded } as unknown as Fetcher,
+      })
+    ).status,
+  ).toBe(404);
+  expect(forwarded).not.toHaveBeenCalled();
+  expect((await callback(challenge, -400)).status).toBe(401);
+  expect((await callback(challenge, 0, true)).status).toBe(401);
+  const res = await callback(challenge);
+  expect(res.status).toBe(200);
+  const data = await res.json<{ plain_token: string; signature: string }>();
+  expect(
+    verify(
+      null,
+      Buffer.from(challenge.d.event_ts + challenge.d.plain_token),
+      createPublicKey(privateKey),
+      Buffer.from(data.signature, 'hex'),
+    ),
+  ).toBe(true);
+});
+
+it('matches only group admins, pins the first match and rejects cross-client or revoked delivery', async () => {
+  production();
+  env.CLIENTS = JSON.stringify({ ...JSON.parse(env.CLIENTS), beta: { token: b, channels: ['qq_group'], qqDaily: 2 } });
+  const { bindingId, code } = await start('qq_group');
+  const base = `/v1/bindings/${bindingId}`;
+  const mention = (role: string, id: string) =>
+    event('GROUP_AT_MESSAGE_CREATE', { content: `绑定 ${code}`, group_openid: id, author: { member_role: role } });
+  await mention('member', 'bad');
+  expect((await api(`${base}/confirm`, 'POST')).status).toBe(409);
+  expect((await api(base, 'GET', 'beta')).status).toBe(404);
+  await mention('admin', 'first');
+  await mention('owner', 'other');
+  const [target, replay] = await Promise.all([confirm(bindingId), confirm(bindingId)]);
+  expect(replay).toBe(target);
+  const path = `/v1/targets/${target}`;
+  expect((await api(path, 'DELETE', 'beta')).status).toBe(404);
+  const body = { target, channel: 'qq_group', text: 'notice' };
+  expect((await call(body, 'k', 'beta')).status).toBe(404);
+  expect((await call({ ...body, channel: 'qq_user' })).status).toBe(404);
+  expect((await call({ ...body, to: 'other' })).status).toBe(400);
+  expect((await call(body)).status).toBe(202);
+  const job = sendQQ.mock.calls[0]?.[0];
+  assert(job);
+  expect(JSON.stringify(job)).not.toContain('first');
+  await event('GROUP_BOT_PROACTIVE_MSG_CHANGE', { group_openid: 'first', allow_proactive_msg: false });
+  expect(await (await api(path)).json()).toMatchObject({ state: 'disabled' });
+  await consume(job, 'qq');
+  expect(await db().status('alpha', job.id)).toMatchObject({ state: 'failed', attempts: 0 });
+  expect((await api(path, 'DELETE')).status).toBe(200);
+  await event('GROUP_BOT_PROACTIVE_MSG_CHANGE', {
+    group_openid: 'first',
+    allow_proactive_msg: true,
+    timestamp: Math.floor(Date.now() / 1000) + 1,
+  });
+  expect((await call(body, 'new')).status).toBe(404);
+  expect(http).not.toHaveBeenCalled();
+});
+
+it('binds by share link or direct chat and revokes both grants when the friend is removed', async () => {
+  production();
+  http.mockImplementation(async (url) => {
+    if (String(url).endsWith('getAppAccessToken')) return Response.json({ access_token: 'access', expires_in: '7200' });
+    if (String(url).endsWith('generate_url_link')) return Response.json({ data: { url: 'https://qun.qq.com/share' } });
+    return Response.json({ id: 'msg' });
+  });
+  const a = await start(),
+    b = await start();
+  expect(a.shareUrl).toBe('https://qun.qq.com/share');
+  await event('FRIEND_ADD', { openid: 'recipient', scene_param: a.code });
+  await event('C2C_MESSAGE_CREATE', { author: { user_openid: 'recipient' }, content: `绑定 ${b.code}` });
+  const first = await confirm(a.bindingId),
+    second = await confirm(b.bindingId);
+  expect(first).not.toBe(second);
+  const body = { target: first, channel: 'qq_user', text: 'notice' };
+  await call(body);
+  const job = sendQQ.mock.calls[0]?.[0];
+  assert(job);
+  await consume(job, 'qq');
+  expect(http.mock.calls.at(-1)?.[0]).toBe('https://api.bot.qq.com/v2/users/recipient/messages');
+  await event('FRIEND_DEL', { openid: 'recipient' });
+  for (const id of [first, second])
+    expect(await (await api(`/v1/targets/${id}`)).json()).toMatchObject({ state: 'revoked' });
+});
+
+it('simulates pairing in preview, expires confirmations and checks revocation before consumption', async () => {
+  env.CLIENTS = env.CLIENTS.replace('"alpha":{', '"alpha":{"qqDirect":false,');
+  expect((await call(qq)).status).toBe(403);
+  const a = await start();
+  expect(a.state).toBe('matched');
+  await change('UPDATE bindings SET expires=0');
+  expect((await api(`/v1/bindings/${a.bindingId}/confirm`, 'POST')).status).toBe(410);
+  const b = await start();
+  const target = await confirm(b.bindingId);
+  await call({ channel: 'qq_user', target, text: 'body' });
+  const job = sendQQ.mock.calls[0]?.[0];
+  assert(job);
+  await api(`/v1/targets/${target}`, 'DELETE');
+  await consume(job, 'qq');
+  expect(await db().status('alpha', job.id)).toMatchObject({ state: 'failed', attempts: 0 });
+  expect(http).not.toHaveBeenCalled();
 });

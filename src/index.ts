@@ -1,21 +1,18 @@
-import { authenticate, clients, hash, parsePayload, policy, readPayload, type Env, type Job } from './contract';
+import { authenticate, clients, hash, parsePayload, policy, readObject, type Env, type Job } from './contract';
+import { bindings, reply } from './bindings';
+export { QQEvents } from './events';
 import { deliver } from './providers';
 export { Coordinator } from './coordinator';
 
 const coordinator = (env: Env) => env.COORDINATOR.getByName('bridge');
-function reply(status: number, body: unknown) {
-  return Response.json(body, {
-    status,
-    headers: { 'Cache-Control': 'no-store', ...(status === 503 ? { 'Retry-After': '10' } : {}) },
-  });
-}
-
 async function route(req: Request, env: Env) {
   const auth = authenticate(req, env);
   if (!auth) return reply(401, { error: 'unauthorized' });
   const { id: client } = auth;
   const path = new URL(req.url).pathname;
   const db = coordinator(env);
+  if (path.startsWith('/v1/bindings') || path.startsWith('/v1/targets/'))
+    return bindings(req, path, env, client, auth.client);
   if (req.method === 'GET') {
     const id = /^\/v1\/messages\/([a-f0-9-]{36})$/.exec(path)?.[1];
     if (id) {
@@ -29,18 +26,32 @@ async function route(req: Request, env: Env) {
   if (req.method !== 'POST' || path !== '/v1/messages') return reply(404, { error: 'not_found' });
   const key = req.headers.get('Idempotency-Key') ?? '';
   if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(key)) return reply(400, { error: 'invalid_key' });
-  const payload = await readPayload(req);
-  if (typeof payload === 'number') return reply(payload, { error: 'invalid_payload' });
+  const body = await readObject(req);
+  if (typeof body === 'number') return reply(body, { error: 'invalid_payload' });
+  const payload = parsePayload(body);
+  if (!payload) return reply(400, { error: 'invalid_payload' });
   const access = policy(env, auth.client, payload.channel);
-  if (!access) return reply(403, { error: 'forbidden' });
+  if (!access || (payload.channel !== 'email' && !payload.target && auth.client.qqDirect === false))
+    return reply(403, { error: 'forbidden' });
   const digest = await hash(client, payload);
   const sender = await hash(env.STAGE, access.sender);
   const result = await db.reserve(
-    { client, key: await hash(key), digest, sender, channel: payload.channel, ttl: payload.ttl },
+    {
+      client,
+      key: await hash(key),
+      digest,
+      sender,
+      channel: payload.channel,
+      ttl: payload.ttl,
+      target: payload.target,
+    },
     { limit: access.limit, shared: access.shared },
   );
   if (result.error)
-    return reply(result.error === 'conflict' ? 409 : result.error === 'quota' ? 429 : 503, { error: result.error });
+    return reply(
+      result.error === 'not_found' ? 404 : result.error === 'conflict' ? 409 : result.error === 'quota' ? 429 : 503,
+      { error: result.error },
+    );
   if (result.existing) return reply(200, result.existing);
   const id = result.publish;
   const queue = payload.channel === 'email' ? env.EMAIL : env.QQ;
@@ -54,11 +65,21 @@ async function consume(env: Env, queue: string, job: Job) {
   if (!payload || typeof job.id !== 'string' || typeof job.client !== 'string') return;
   const provider = payload.channel === 'email' ? 'email' : 'qq';
   if (queue !== `pioneer-bridge-${env.STAGE}-${provider}`) return;
-  const access = policy(env, clients(env).get(job.client), payload.channel);
+  const config = clients(env).get(job.client);
+  const access =
+    provider === 'qq' && !payload.target && config?.qqDirect === false
+      ? undefined
+      : policy(env, config, payload.channel);
   const digest = await hash(job.client, payload);
   const sender = await hash(env.STAGE, access?.sender);
   const db = coordinator(env);
-  const claim = await db.claim(job.id, digest, sender, access ? { limit: access.limit, shared: access.shared } : null);
+  const claim = await db.claim(
+    job.id,
+    digest,
+    sender,
+    access ? { limit: access.limit, shared: access.shared } : null,
+    payload.target,
+  );
   if (!claim) return;
   if ('delay' in claim) return claim.delay;
   const outcome = await deliver(env, { ...job, payload }, access?.sender, claim.expires);

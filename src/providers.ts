@@ -1,4 +1,4 @@
-import type { Env, Job } from './contract';
+import { hash, type Env, type Job } from './contract';
 
 export type Outcome =
   | { state: 'sent' | 'simulated' | 'failed' | 'unknown' | 'expired' }
@@ -67,10 +67,20 @@ export async function deliver(env: Env, job: Job, sender: string | undefined, ex
   const access = await token(sender, env.QQ_APP_SECRET).catch(() => undefined);
   if (!access) return { state: 'retry' };
   if (Date.now() >= expires) return { state: 'expired' };
+  const to = payload.target
+    ? await env.COORDINATOR.getByName('bridge').resolve(
+        job.client,
+        await hash(env.STAGE, sender),
+        payload.channel,
+        payload.target,
+      )
+    : payload.to;
+  if (!to) return { state: 'failed' };
+  if (Date.now() >= expires) return { state: 'expired' };
   const route = payload.channel === 'qq_group' ? 'groups' : 'users';
   try {
     const { status, data, accepted, after } = await post(
-      `${QQ}/v2/${route}/${payload.to}/messages`,
+      `${QQ}/v2/${route}/${to}/messages`,
       { msg_type: 0, content: payload.text },
       { Authorization: `QQBot ${access}` },
     );
@@ -89,4 +99,20 @@ export async function deliver(env: Env, job: Job, sender: string | undefined, ex
     return { state: 'unknown' };
   }
   return { state: 'unknown' };
+}
+
+// A missing share URL leaves private-message pairing available.
+export async function shareLink(env: Env, code: string) {
+  if (!env.QQ_APP_ID || !env.QQ_APP_SECRET) return;
+  const access = await token(env.QQ_APP_ID, env.QQ_APP_SECRET);
+  if (!access) return;
+  const { status, data } = await post(
+    `${QQ}/v2/generate_url_link`,
+    { callback_data: code },
+    { Authorization: `QQBot ${access}` },
+  );
+  const url = (data.data as { url?: unknown } | undefined)?.url;
+  if (status !== 200 || typeof url !== 'string') return;
+  const parsed = new URL(url);
+  if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.qq.com')) return url;
 }

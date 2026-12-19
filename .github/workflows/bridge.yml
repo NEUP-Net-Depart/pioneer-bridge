@@ -70,3 +70,9 @@ jobs:
           writeFileSync(process.argv[2], JSON.stringify(secrets), { mode: 0o600 });
           JS
           npx wrangler deploy --env "$TARGET" --secrets-file "$file"
+      - name: Deploy QQ event ingress
+        if: inputs.target == 'production'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx wrangler deploy -c wrangler.qq.jsonc

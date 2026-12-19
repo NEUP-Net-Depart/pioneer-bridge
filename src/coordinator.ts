@@ -1,11 +1,20 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { Channel, Env } from './contract';
+import type { Change, Scope } from './bindings';
+import type { Channel, Env, QQChannel } from './contract';
 import type { Outcome } from './providers';
 
 const DAY = 86_400_000;
 const day = (time: number) => new Date(time).toISOString().slice(0, 10);
 type Limits = { limit: number; shared: number };
-type Reservation = { client: string; key: string; digest: string; sender: string; channel: Channel; ttl: number };
+type Reservation = {
+  target?: string;
+  client: string;
+  key: string;
+  digest: string;
+  sender: string;
+  channel: Channel;
+  ttl: number;
+};
 type Final = 'sent' | 'simulated' | 'failed' | 'expired' | 'unknown';
 type Row = {
   id: string;
@@ -39,7 +48,160 @@ export class Coordinator extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS daily (
         day TEXT, client TEXT, channel TEXT, event TEXT, n INTEGER,
         PRIMARY KEY(day,client,channel,event));
-      CREATE TABLE IF NOT EXISTS recent (provider TEXT, at INTEGER);`);
+      CREATE TABLE IF NOT EXISTS recent (provider TEXT, at INTEGER);
+      CREATE TABLE IF NOT EXISTS bindings(
+        id TEXT PRIMARY KEY, client TEXT NOT NULL, sender TEXT NOT NULL, channel TEXT NOT NULL,
+        code TEXT UNIQUE, expires INTEGER NOT NULL, openid TEXT, target TEXT, matched INTEGER);
+      CREATE INDEX IF NOT EXISTS binding_expiry ON bindings(expires);
+      CREATE TABLE IF NOT EXISTS targets(
+        id TEXT PRIMARY KEY, client TEXT NOT NULL, sender TEXT NOT NULL, channel TEXT NOT NULL,
+        openid TEXT, state TEXT NOT NULL, changed INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS recipient ON targets(sender,channel,openid);`);
+  }
+
+  createBinding(scope: Scope, code: string, simulate: boolean) {
+    const now = Date.now();
+    const { mine, total } = this.sql
+      .exec<{ mine: number; total: number }>(
+        'SELECT COUNT(*) FILTER(WHERE client=?) mine, COUNT(*) total FROM bindings WHERE expires>?',
+        scope.client,
+        now + 240000,
+      )
+      .one();
+    if (mine >= 60 || total >= 120) return;
+    const bindingId = `bnd_${crypto.randomUUID()}`;
+    this.sql.exec(
+      'INSERT INTO bindings(id,client,sender,channel,code,expires,openid,matched) VALUES (?,?,?,?,?,?,?,?)',
+      bindingId,
+      scope.client,
+      scope.sender,
+      scope.channel,
+      simulate ? null : code,
+      now + 300000,
+      simulate ? bindingId : null,
+      simulate ? now : null,
+    );
+    return {
+      bindingId,
+      channel: scope.channel,
+      state: simulate ? 'matched' : 'pending',
+      expiresAt: new Date(now + 300000).toISOString(),
+    };
+  }
+
+  binding(
+    client: string,
+    sender: string,
+    channels: QQChannel[],
+    bindingId: string,
+    action: 'get' | 'cancel' | 'confirm',
+  ) {
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.sql
+        .exec<{
+          channel: QQChannel;
+          code: string | null;
+          openid: string | null;
+          expires: number;
+          target: string | null;
+          matched: number;
+        }>('SELECT * FROM bindings WHERE id=? AND client=? AND sender=?', bindingId, client, sender)
+        .toArray()[0];
+      if (!row || !channels.includes(row.channel)) return;
+      const base = { bindingId, channel: row.channel, expiresAt: new Date(row.expires).toISOString() };
+      if (!row.target && row.expires <= Date.now()) return { ...base, state: 'expired' };
+      if (action === 'cancel' && !row.target) {
+        this.sql.exec('UPDATE bindings SET openid=NULL,code=NULL WHERE id=?', bindingId);
+      } else if (action === 'confirm' && row.openid && !row.target) {
+        row.target = `tgt_${crypto.randomUUID()}`;
+        this.sql.exec(
+          "INSERT INTO targets VALUES(?,?,?,?,?,'active',?)",
+          row.target,
+          client,
+          sender,
+          row.channel,
+          row.openid,
+          row.matched,
+        );
+        this.sql.exec('UPDATE bindings SET target=?,openid=NULL WHERE id=?', row.target, bindingId);
+      }
+      if (row.target) return { ...base, state: 'confirmed', targetId: row.target };
+      return {
+        ...base,
+        state: action === 'cancel' || (!row.code && !row.openid) ? 'cancelled' : row.openid ? 'matched' : 'pending',
+      };
+    });
+  }
+
+  target(client: string, sender: string, channels: QQChannel[], targetId: string, revoke: boolean) {
+    const row = this.sql
+      .exec<{ channel: QQChannel; state: string }>(
+        'SELECT channel,state FROM targets WHERE id=? AND client=? AND sender=?',
+        targetId,
+        client,
+        sender,
+      )
+      .toArray()[0];
+    if (!row || !channels.includes(row.channel)) return;
+    if (revoke && row.state !== 'revoked') {
+      this.sql.exec("UPDATE targets SET state='revoked',openid=NULL,changed=? WHERE id=?", Date.now(), targetId);
+      row.state = 'revoked';
+    }
+    return { targetId, ...row };
+  }
+
+  event(sender: string, event: Change) {
+    this.ctx.storage.transactionSync(() => {
+      const { kind, channel, openid, at } = event;
+      if (kind === 'match') {
+        // A single conditional update wins even when QQ redelivers events.
+        this.sql.exec(
+          `UPDATE bindings SET openid=?,matched=?,code=NULL WHERE sender=? AND channel=? AND code=?
+          AND expires>? AND expires<=?`,
+          openid,
+          at,
+          sender,
+          channel,
+          event.codeHash,
+          Date.now(),
+          at + 301000,
+        );
+        return;
+      }
+      if (kind !== 'active')
+        this.sql.exec(
+          'UPDATE bindings SET openid=NULL WHERE sender=? AND channel=? AND openid=? AND matched<=?',
+          sender,
+          channel,
+          openid,
+          at,
+        );
+      this.sql.exec(
+        `UPDATE targets SET state=?,changed=?,openid=? WHERE sender=? AND channel=? AND openid=?
+        AND (changed<? OR (changed=? AND ?!='active'))`,
+        kind,
+        at,
+        kind === 'revoked' ? null : openid,
+        sender,
+        channel,
+        openid,
+        at,
+        at,
+        kind,
+      );
+    });
+  }
+
+  resolve(client: string, sender: string, channel: Channel, id: string) {
+    return this.sql
+      .exec<{ openid: string }>(
+        "SELECT openid FROM targets WHERE id=? AND client=? AND sender=? AND channel=? AND state='active'",
+        id,
+        client,
+        sender,
+        channel,
+      )
+      .toArray()[0]?.openid;
   }
 
   private count(row: Pick<Row, 'client' | 'channel'>, event: string) {
@@ -81,6 +243,8 @@ export class Coordinator extends DurableObject<Env> {
         this.sql.exec('UPDATE messages SET next=? WHERE id=?', now + 10000, row.id);
         return { publish: row.id } as const;
       }
+      if (input.target && !this.resolve(input.client, input.sender, input.channel, input.target))
+        return { error: 'not_found' } as const;
       if (!this.charge(input, limits)) {
         this.count(input, 'quota');
         return { error: 'quota' } as const;
@@ -135,14 +299,19 @@ export class Coordinator extends DurableObject<Env> {
       .toArray();
   }
 
-  claim(id: string, digest: string, sender: string, limits: Limits | null) {
+  claim(id: string, digest: string, sender: string, limits: Limits | null, target?: string) {
     return this.ctx.storage.transactionSync(() => {
       const row = this.sql.exec<Row>('SELECT * FROM messages WHERE id=?', id).toArray()[0];
       if (!row || row.digest !== digest) return null;
       const now = Date.now();
       this.settle(row, now);
       if (!['pending', 'queued', 'retry'].includes(row.state)) return null;
-      if (!limits?.limit || !limits.shared || sender !== row.sender) {
+      if (
+        !limits?.limit ||
+        !limits.shared ||
+        sender !== row.sender ||
+        (target && !this.resolve(row.client, sender, row.channel, target))
+      ) {
         this.finish(row, row.uncertain ? 'unknown' : 'failed');
         return null;
       }
@@ -221,6 +390,8 @@ export class Coordinator extends DurableObject<Env> {
       "DELETE FROM messages WHERE expires<? AND state IN ('sent','simulated','failed','expired','unknown')",
       now - 2 * DAY,
     );
+    this.sql.exec('DELETE FROM bindings WHERE expires<?', now);
+    this.sql.exec("DELETE FROM targets WHERE state='revoked' AND changed<?", now - 2 * DAY);
     this.sql.exec('DELETE FROM daily WHERE day<?', day(now - 30 * DAY));
   }
 }

@@ -13,7 +13,7 @@
     "format": "biome format . --write",
     "format:check": "biome format .",
     "test": "vitest run",
-    "build": "wrangler deploy --dry-run --env preview --outdir dist/preview && wrangler deploy --dry-run --env production --outdir dist/production",
+    "build": "wrangler deploy --dry-run --env preview --outdir dist/preview && wrangler deploy --dry-run --env production --outdir dist/production && wrangler deploy --dry-run -c wrangler.qq.jsonc --outdir dist/ingress",
     "verify": "npm run typecheck && npm run lint && npm run format:check && npm test && npm run build"
   },
   "devDependencies": {
