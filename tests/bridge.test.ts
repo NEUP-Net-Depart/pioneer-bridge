@@ -277,9 +277,24 @@ it('keeps API routes private and authenticates raw callback bytes, timestamp and
   expect(forwarded).not.toHaveBeenCalled();
   expect((await callback(challenge, -400)).status).toBe(401);
   expect((await callback(challenge, 0, true)).status).toBe(401);
-  const res = await callback(challenge);
+  const unsigned = (payload: unknown, headers = {}) =>
+    receive(
+      new Request('https://events/qq/events', {
+        method: 'POST',
+        headers: { 'X-Bot-Appid': 'bot', ...headers },
+        body: JSON.stringify(payload),
+      }),
+      env,
+    );
+  expect((await unsigned({ op: 0, t: 'FRIEND_DEL', d: {} })).status).toBe(401);
+  expect((await unsigned(challenge, { 'X-Bot-Appid': 'other' })).status).toBe(401);
+  expect((await unsigned(challenge, { 'X-Signature-Ed25519': '' })).status).toBe(401);
+  expect((await unsigned({ op: 13, d: { ...challenge.d, plain_token: '{"op":0}' } })).status).toBe(400);
+  expect((await unsigned({ op: 13, d: { ...challenge.d, event_ts: '1000000000' } })).status).toBe(400);
+  const res = await unsigned(challenge);
   expect(res.status).toBe(200);
   const data = await res.json<{ plain_token: string; signature: string }>();
+  expect(await (await callback(challenge)).json()).toEqual(data);
   expect(
     verify(
       null,
