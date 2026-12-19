@@ -13,7 +13,7 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Match one test per channel
+      - name: Match one group test
         env:
           CHECK: ${{ secrets.QQ_TEST_50460568756 }}
           APP: ${{ secrets.QQ_APP_ID }}
@@ -57,8 +57,7 @@ jobs:
           if (url.protocol !== 'wss:' || !url.hostname.endsWith('.qq.com')) fail('Unexpected gateway')
           const socket = new WebSocket(url)
           const send = (op, d) => socket.send(JSON.stringify({op, d}))
-          const seen = new Set()
-          let sequence = null, completed = 0
+          let sequence = null, matched = false
           const heartbeat = () => send(1, sequence)
           setTimeout(() => fail('Timeout'), 550000)
           socket.onerror = () => fail('QQ WebSocket error')
@@ -74,15 +73,12 @@ jobs:
             if (op === 9 || op === 7) fail('Gateway ended', op)
             if (op !== 0) return
             if (t === 'READY') return forward('ready')
-            const channel = t === 'C2C_MESSAGE_CREATE' ? 'qq_user' : t === 'GROUP_AT_MESSAGE_CREATE' ? 'qq_group' : null
-            if (!channel || seen.has(channel) || d.author?.bot || d.content?.trim() !== config[channel]) return
-            const to = channel === 'qq_user' ? d.author?.user_openid : d.group_openid
+            if (t !== 'GROUP_AT_MESSAGE_CREATE' || matched || d.author?.bot || !config.qq_group || d.content?.trim() !== config.qq_group) return
+            const to = d.group_openid
             if (!/^[a-zA-Z0-9_-]{16,128}$/.test(to ?? '') || /^[0-9]+$/.test(to)) fail('Invalid destination')
-            seen.add(channel)
-            await forward(channel, to)
-            if (++completed === 2) {
-              socket.close()
-              process.exit(0)
-            }
+            matched = true
+            await forward('qq_group', to)
+            socket.close()
+            process.exit(0)
           }
           JS
