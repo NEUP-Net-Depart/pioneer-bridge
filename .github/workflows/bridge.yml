@@ -75,14 +75,11 @@ jobs:
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/qq-deploy.jsonl
         run: npx wrangler deploy -c wrangler.qq.jsonc
       - name: Check public QQ callback boundary
         if: inputs.target == 'production'
         run: |
-          host=$(jq -er 'select(.type=="deploy") | .targets[0]' "$RUNNER_TEMP/qq-deploy.jsonl")
-          host="${host#https://}"
-          [[ "$host" =~ ^pioneer-bridge-qq-events[.][a-z0-9-]+[.]workers[.]dev$ ]]
+          host=$(jq -er '.name' pages/wrangler.jsonc).pages.dev
           check() {
             status=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -X POST "https://$host/$1")
             echo "$1 returned $status"

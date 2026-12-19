@@ -80,4 +80,15 @@ CLIENTS='{"example":{"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","channels":["ema
 2. 在 GitHub 建立 `preview`、`production` 两个 Environment，分别配置 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN` 和 `CLIENTS` Secrets。Cloudflare 令牌需能部署 Worker、管理队列绑定和定时触发器。`CLIENTS` 只填 JSON 值。为生产环境启用审核和 `main` 分支限制，隔离各环境的令牌。
 3. 生产环境另配 `RESEND_API_KEY`、`QQ_APP_ID`、`QQ_APP_SECRET` Secrets。确认 Resend 发件域已验证，QQ Bot 具备主动发送权限、目标关系和接口访问条件。工作流通过 `--secrets-file` 将应用凭证随版本写入 Worker Secrets，轮换时更新对应 GitHub Environment 后重新发布。
 4. Push 和 PR 只执行检查。通过 **Actions → Pioneer Bridge → Run workflow** 从 `main` 选择目标环境，默认 `preview`。先用 Preview 验证绑定和 `simulated` 终态。Production 会真实发送。
-5. Production 工作流还会发布 `wrangler.qq.jsonc` 中的 `pioneer-bridge-qq-events`，仅转发 `POST /qq/events` 到 Bridge 的 `QQEvents` 命名入口。QQ 开放平台配置此 Worker 的 HTTPS 回调地址，选择部分接收，订阅 `C2C_MESSAGE_CREATE`、`FRIEND_ADD`、`FRIEND_DEL`、`C2C_MSG_RECEIVE`、`C2C_MSG_REJECT`、`GROUP_AT_MESSAGE_CREATE`、`GROUP_DEL_ROBOT`、`GROUP_BOT_PROACTIVE_MSG_CHANGE`。按[官方签名规范](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/interface-framework/sign.html)校验 AppID、时间戳和原始请求签名。仅 [URL 验证](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/webhook.html)（`op=13`）可省略两个签名头，限新鲜时间戳和受限字符的短令牌，不写入状态。确认 QQ 后台验证通过，并核实机器人可添加范围。绑定不证明真实 QQ 号，也不保证用户已开启主动消息。
+5. Production 工作流同时发布私有 Worker `pioneer-bridge-qq-events`，仅转发 `POST /qq/events` 到 Bridge 的 `QQEvents` 命名入口。QQ 校验时未能访问 `workers.dev`，因此用同账户的 Cloudflare Pages 提供 HTTPS 地址。Pages 只绑定这个私有 Worker，不配置密钥。每次生产发布检查实际回调地址的访问边界。
+6. 首次搭建时，待两个生产 Worker 发布后，用有 Pages 权限的账号执行以下命令。若使用其他项目名，先同步修改 `pages/wrangler.jsonc`。首次发布遇到入口检查失败时，在 Pages 就绪后重新运行。只有入口路径或 Pages 绑定更改时才需重新上传，日常发布不需要给 Actions 增加 Pages 权限。
+
+   ```sh
+   npx wrangler pages project create pioneer-bridge-qq-events --production-branch main
+   npm run build
+   mkdir -p dist/pages
+   cp dist/ingress/ingress.js dist/pages/_worker.js
+   (cd pages && npx wrangler pages deploy --branch main --no-bundle)
+   ```
+
+7. 在 QQ 开放平台配置 `https://pioneer-bridge-qq-events.pages.dev/qq/events`，选择部分接收，订阅 `C2C_MESSAGE_CREATE`、`FRIEND_ADD`、`FRIEND_DEL`、`C2C_MSG_RECEIVE`、`C2C_MSG_REJECT`、`GROUP_AT_MESSAGE_CREATE`、`GROUP_DEL_ROBOT`、`GROUP_BOT_PROACTIVE_MSG_CHANGE`。按[官方签名规范](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/interface-framework/sign.html)校验 AppID、时间戳和原始请求签名。仅 [URL 验证](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/webhook.html)（`op=13`）可省略两个签名头，仅签署时间差不超过 5 分钟且字符集受限的短令牌，不写入状态。确认 QQ 后台验证通过，并核实机器人可添加范围。绑定不证明真实 QQ 号，也不保证用户已开启主动消息。
